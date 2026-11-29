@@ -1,0 +1,369 @@
+name: Build StrudsEChest JAR
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Generate Plugin Source & Config
+        run: |
+          rm -rf src target pom.xml
+          mkdir -p src/main/java/com/strudsen/echest src/main/resources
+
+          cat << 'EOF' > src/main/resources/plugin.yml
+          name: StrudsEChest
+          version: 1.0.0
+          main: com.strudsen.echest.StrudsEChest
+          api-version: '1.21'
+          description: Expands Ender Chests to 54 slots (6 rows) without losing existing items
+          commands:
+            ec:
+              description: Open your 54-slot Double Ender Chest
+              usage: /ec [player]
+              aliases: [enderchest, echest]
+          permissions:
+            strudsechest.admin:
+              description: View or edit another player's Ender Chest
+              default: op
+          EOF
+
+          cat << 'EOF' > pom.xml
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+              <modelVersion>4.0.0</modelVersion>
+              <groupId>com.strudsen</groupId>
+              <artifactId>StrudsEChest</artifactId>
+              <version>1.0.0</version>
+              <packaging>jar</packaging>
+              <properties>
+                  <maven.compiler.source>21</maven.compiler.source>
+                  <maven.compiler.target>21</maven.compiler.target>
+                  <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+              </properties>
+              <repositories>
+                  <repository>
+                      <id>papermc</id>
+                      <url>https://repo.papermc.io/repository/maven-public/</url>
+                  </repository>
+              </repositories>
+              <dependencies>
+                  <dependency>
+                      <groupId>io.papermc.paper</groupId>
+                      <artifactId>paper-api</artifactId>
+                      <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+              </dependencies>
+              <build>
+                  <plugins>
+                      <plugin>
+                          <groupId>org.apache.maven.plugins</groupId>
+                          <artifactId>maven-compiler-plugin</artifactId>
+                          <version>3.13.0</version>
+                      </plugin>
+                  </plugins>
+              </build>
+          </project>
+          EOF
+
+          cat << 'EOF' > src/main/java/com/strudsen/echest/StrudsEChest.java
+          package com.strudsen.echest;
+
+          import net.kyori.adventure.text.Component;
+          import net.kyori.adventure.text.format.NamedTextColor;
+          import org.bukkit.Bukkit;
+          import org.bukkit.Location;
+          import org.bukkit.Material;
+          import org.bukkit.OfflinePlayer;
+          import org.bukkit.Sound;
+          import org.bukkit.block.Block;
+          import org.bukkit.block.EnderChest;
+          import org.bukkit.command.Command;
+          import org.bukkit.command.CommandExecutor;
+          import org.bukkit.command.CommandSender;
+          import org.bukkit.configuration.ConfigurationSection;
+          import org.bukkit.configuration.file.YamlConfiguration;
+          import org.bukkit.entity.Player;
+          import org.bukkit.event.EventHandler;
+          import org.bukkit.event.EventPriority;
+          import org.bukkit.event.Listener;
+          import org.bukkit.event.block.Action;
+          import org.bukkit.event.inventory.InventoryCloseEvent;
+          import org.bukkit.event.player.PlayerInteractEvent;
+          import org.bukkit.event.player.PlayerQuitEvent;
+          import org.bukkit.inventory.EquipmentSlot;
+          import org.bukkit.inventory.Inventory;
+          import org.bukkit.inventory.ItemStack;
+          import org.bukkit.plugin.java.JavaPlugin;
+          import org.jetbrains.annotations.NotNull;
+
+          import java.io.File;
+          import java.io.IOException;
+          import java.util.*;
+
+          public class StrudsEChest extends JavaPlugin implements CommandExecutor, Listener {
+
+              private static final int ECHEST_SIZE = 54;
+
+              private File dataFile;
+              private YamlConfiguration dataConfig;
+
+              // Target Player UUID -> 54-slot ItemStack array
+              private final Map<UUID, ItemStack[]> storedChests = new HashMap<>();
+              private final Set<UUID> migratedPlayers = new HashSet<>();
+
+              // Viewer UUID -> OpenSession (tracks which chest is open and which physical block to close)
+              private final Map<UUID, OpenSession> activeSessions = new HashMap<>();
+
+              @Override
+              public void onEnable() {
+                  this.dataFile = new File(getDataFolder(), "echests.yml");
+                  loadAll();
+
+                  if (getCommand("ec") != null) {
+                      getCommand("ec").setExecutor(this);
+                  }
+                  getServer().getPluginManager().registerEvents(this, this);
+
+                  // Auto-save every 2 minutes
+                  Bukkit.getScheduler().runTaskTimer(this, this::saveAll, 2400L, 2400L);
+
+                  getLogger().info("StrudsEChest enabled! 54-slot Double Ender Chests with vanilla item migration active.");
+              }
+
+              @Override
+              public void onDisable() {
+                  // Flush any currently open inventories before shutdown
+                  for (Player p : Bukkit.getOnlinePlayers()) {
+                      OpenSession session = activeSessions.get(p.getUniqueId());
+                      if (session != null) {
+                          saveInventoryToStorage(session.ownerUuid, p.getOpenInventory().getTopInventory());
+                      }
+                  }
+                  saveAll();
+              }
+
+              // ==================== PHYSICAL ENDER CHEST INTERACTION ====================
+              @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+              public void onEnderChestInteract(PlayerInteractEvent event) {
+                  if (event.getHand() != EquipmentSlot.HAND) return;
+                  if (event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+
+                  Block block = event.getClickedBlock();
+                  if (block == null || block.getType() != Material.ENDER_CHEST) return;
+
+                  Player player = event.getPlayer();
+                  // Allow sneak-placing blocks against an Ender Chest
+                  if (player.isSneaking() && !player.getInventory().getItemInMainHand().getType().isAir()) {
+                      return;
+                  }
+
+                  event.setCancelled(true);
+                  openDoubleEnderChest(player, player.getUniqueId(), "Ender Chest", block.getLocation());
+              }
+
+              // ==================== /EC COMMAND ====================
+              @Override
+              public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
+                  if (!(sender instanceof Player player)) {
+                      sender.sendMessage(Component.text("Only players can open an Ender Chest.", NamedTextColor.RED));
+                      return true;
+                  }
+
+                  if (args.length >= 1 && (player.isOp() || player.hasPermission("strudsechest.admin"))) {
+                      OfflinePlayer target = Bukkit.getOfflinePlayer(args[0]);
+                      String name = (target.getName() != null) ? target.getName() : args[0];
+                      openDoubleEnderChest(player, target.getUniqueId(), name + "'s Ender Chest", null);
+                      return true;
+                  }
+
+                  openDoubleEnderChest(player, player.getUniqueId(), "Ender Chest", null);
+                  return true;
+              }
+
+              // ==================== OPEN, MIGRATE & SAVE ====================
+              public void openDoubleEnderChest(Player viewer, UUID ownerUuid, String title, Location blockLoc) {
+                  ItemStack[] contents = getOrMigrateContents(ownerUuid);
+
+                  Inventory inv = Bukkit.createInventory(null, ECHEST_SIZE, Component.text(title));
+                  for (int i = 0; i < ECHEST_SIZE; i++) {
+                      if (contents[i] != null) {
+                          inv.setItem(i, contents[i].clone());
+                      }
+                  }
+
+                  // Play Ender Chest open sound and lid animation if opened from a physical block
+                  if (blockLoc != null && blockLoc.getBlock().getState() instanceof EnderChest chestState) {
+                      chestState.open();
+                      blockLoc.getWorld().playSound(blockLoc, Sound.BLOCK_ENDER_CHEST_OPEN, 0.7f, 1.0f);
+                  } else {
+                      viewer.playSound(viewer.getLocation(), Sound.BLOCK_ENDER_CHEST_OPEN, 0.7f, 1.0f);
+                  }
+
+                  activeSessions.put(viewer.getUniqueId(), new OpenSession(ownerUuid, blockLoc));
+                  viewer.openInventory(inv);
+              }
+
+              private ItemStack[] getOrMigrateContents(UUID ownerUuid) {
+                  ItemStack[] existing = storedChests.get(ownerUuid);
+                  if (existing != null && migratedPlayers.contains(ownerUuid)) {
+                      return existing;
+                  }
+
+                  ItemStack[] expanded = new ItemStack[ECHEST_SIZE];
+                  if (existing != null) {
+                      System.arraycopy(existing, 0, expanded, 0, Math.min(existing.length, ECHEST_SIZE));
+                  }
+
+                  // First-time migration from vanilla 27-slot Ender Chest so zero items are ever lost
+                  Player onlineOwner = Bukkit.getPlayer(ownerUuid);
+                  if (onlineOwner != null && !migratedPlayers.contains(ownerUuid)) {
+                      Inventory vanillaEc = onlineOwner.getEnderChest();
+                      for (int i = 0; i < Math.min(27, vanillaEc.getSize()); i++) {
+                          ItemStack item = vanillaEc.getItem(i);
+                          if (item != null && !item.getType().isAir() && expanded[i] == null) {
+                              expanded[i] = item.clone();
+                          }
+                      }
+                      migratedPlayers.add(ownerUuid);
+                      storedChests.put(ownerUuid, expanded);
+                      saveAll();
+                  } else {
+                      storedChests.put(ownerUuid, expanded);
+                  }
+
+                  return expanded;
+              }
+
+              @EventHandler
+              public void onInventoryClose(InventoryCloseEvent event) {
+                  if (!(event.getPlayer() instanceof Player viewer)) return;
+                  OpenSession session = activeSessions.remove(viewer.getUniqueId());
+                  if (session == null) return;
+
+                  saveInventoryToStorage(session.ownerUuid, event.getInventory());
+                  saveAll();
+
+                  // Close lid animation & play sound
+                  if (session.blockLoc != null && session.blockLoc.getBlock().getState() instanceof EnderChest chestState) {
+                      // Only close the lid if nobody else is currently viewing this same block
+                      boolean anyoneElseViewing = false;
+                      for (OpenSession other : activeSessions.values()) {
+                          if (session.blockLoc.equals(other.blockLoc)) {
+                              anyoneElseViewing = true;
+                              break;
+                          }
+                      }
+                      if (!anyoneElseViewing) {
+                          chestState.close();
+                      }
+                      session.blockLoc.getWorld().playSound(session.blockLoc, Sound.BLOCK_ENDER_CHEST_CLOSE, 0.7f, 1.0f);
+                  } else {
+                      viewer.playSound(viewer.getLocation(), Sound.BLOCK_ENDER_CHEST_CLOSE, 0.7f, 1.0f);
+                  }
+              }
+
+              private void saveInventoryToStorage(UUID ownerUuid, Inventory inv) {
+                  ItemStack[] updated = new ItemStack[ECHEST_SIZE];
+                  for (int i = 0; i < ECHEST_SIZE; i++) {
+                      ItemStack item = inv.getItem(i);
+                      updated[i] = (item != null && !item.getType().isAir()) ? item.clone() : null;
+                  }
+                  storedChests.put(ownerUuid, updated);
+                  migratedPlayers.add(ownerUuid);
+
+                  // Mirror first 27 slots back to vanilla Ender Chest if owner is online as a backup safeguard
+                  Player onlineOwner = Bukkit.getPlayer(ownerUuid);
+                  if (onlineOwner != null) {
+                      Inventory vanillaEc = onlineOwner.getEnderChest();
+                      for (int i = 0; i < Math.min(27, vanillaEc.getSize()); i++) {
+                          vanillaEc.setItem(i, updated[i] != null ? updated[i].clone() : null);
+                      }
+                  }
+              }
+
+              @EventHandler
+              public void onQuit(PlayerQuitEvent event) {
+                  UUID id = event.getPlayer().getUniqueId();
+                  OpenSession session = activeSessions.remove(id);
+                  if (session != null) {
+                      saveInventoryToStorage(session.ownerUuid, event.getPlayer().getOpenInventory().getTopInventory());
+                      saveAll();
+                  }
+              }
+
+              // ==================== PERSISTENCE ====================
+              private void loadAll() {
+                  storedChests.clear();
+                  migratedPlayers.clear();
+
+                  if (!dataFile.exists()) {
+                      getDataFolder().mkdirs();
+                      try { dataFile.createNewFile(); } catch (IOException ignored) {}
+                  }
+                  dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+
+                  for (String uuidKey : dataConfig.getKeys(false)) {
+                      try {
+                          UUID uuid = UUID.fromString(uuidKey);
+                          ConfigurationSection sec = dataConfig.getConfigurationSection(uuidKey);
+                          if (sec == null) continue;
+
+                          if (sec.getBoolean("migrated", false)) {
+                              migratedPlayers.add(uuid);
+                          }
+
+                          ItemStack[] items = new ItemStack[ECHEST_SIZE];
+                          ConfigurationSection slotsSec = sec.getConfigurationSection("slots");
+                          if (slotsSec != null) {
+                              for (String slotStr : slotsSec.getKeys(false)) {
+                                  int slot = Integer.parseInt(slotStr);
+                                  if (slot >= 0 && slot < ECHEST_SIZE) {
+                                      items[slot] = slotsSec.getItemStack(slotStr);
+                                  }
+                              }
+                          }
+                          storedChests.put(uuid, items);
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private synchronized void saveAll() {
+                  dataConfig = new YamlConfiguration();
+                  for (Map.Entry<UUID, ItemStack[]> entry : storedChests.entrySet()) {
+                      String uuidKey = entry.getKey().toString();
+                      dataConfig.set(uuidKey + ".migrated", migratedPlayers.contains(entry.getKey()));
+                      ItemStack[] items = entry.getValue();
+                      for (int i = 0; i < ECHEST_SIZE; i++) {
+                          if (items[i] != null && !items[i].getType().isAir()) {
+                              dataConfig.set(uuidKey + ".slots." + i, items[i]);
+                          }
+                      }
+                  }
+                  try {
+                      dataConfig.save(dataFile);
+                  } catch (IOException e) {
+                      getLogger().severe("Failed to save echests.yml: " + e.getMessage());
+                  }
+              }
+
+              private record OpenSession(UUID ownerUuid, Location blockLoc) {}
+          }
+          EOF
+
+      - name: Compile JAR
+        run: mvn clean package
+
+      - name: Upload Plugin JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: StrudsEChest-1.0.0
+          path: target/StrudsEChest-1.0.0.jar
