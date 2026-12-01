@@ -127,11 +127,9 @@ jobs:
               private File backupFile;
               private YamlConfiguration dataConfig;
 
-              // Owner UUID -> 54-slot ItemStack array
               private final Map<UUID, ItemStack[]> storedChests = new ConcurrentHashMap<>();
               private final Set<UUID> migratedPlayers = ConcurrentHashMap.newKeySet();
 
-              // Dedicated InventoryHolder so ONLY real StrudsEChest inventories can ever save to echests.yml
               private static final class EnderChestHolder implements InventoryHolder {
                   final UUID ownerUuid;
                   final Location blockLoc;
@@ -160,7 +158,6 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
-                  // Auto-save every 2 minutes
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       flushAllOpenChests();
                       saveAll();
@@ -186,11 +183,9 @@ jobs:
 
               @EventHandler
               public void onJoin(PlayerJoinEvent event) {
-                  // Migrate vanilla 27-slot Ender Chest immediately when owner joins if not yet migrated
                   getOrMigrateContents(event.getPlayer().getUniqueId());
               }
 
-              // ==================== PHYSICAL ENDER CHEST INTERACTION ====================
               @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
               public void onEnderChestInteract(PlayerInteractEvent event) {
                   if (event.getHand() != EquipmentSlot.HAND) return;
@@ -208,7 +203,6 @@ jobs:
                   openDoubleEnderChest(player, player.getUniqueId(), "Ender Chest", block.getLocation());
               }
 
-              // ==================== /EC COMMAND ====================
               @Override
               public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command, @NotNull String label, @NotNull String[] args) {
                   if (!(sender instanceof Player player)) {
@@ -227,9 +221,7 @@ jobs:
                   return true;
               }
 
-              // ==================== OPEN, MIGRATE & SAVE ====================
               public void openDoubleEnderChest(Player viewer, UUID ownerUuid, String title, Location blockLoc) {
-                  // If someone else is already viewing this exact Ender Chest, sync their live inventory first
                   for (Player online : Bukkit.getOnlinePlayers()) {
                       Inventory top = online.getOpenInventory().getTopInventory();
                       if (top.getHolder() instanceof EnderChestHolder openHolder && openHolder.ownerUuid.equals(ownerUuid)) {
@@ -270,7 +262,6 @@ jobs:
                       System.arraycopy(existing, 0, expanded, 0, Math.min(existing.length, ECHEST_SIZE));
                   }
 
-                  // Only mark migrated once the owner is actually online so their vanilla 27-slot EChest can be read
                   Player onlineOwner = Bukkit.getPlayer(ownerUuid);
                   if (onlineOwner != null && !migratedPlayers.contains(ownerUuid)) {
                       Inventory vanillaEc = onlineOwner.getEnderChest();
@@ -290,7 +281,6 @@ jobs:
                   return expanded;
               }
 
-              // Sync any live edits if two viewers have the same Ender Chest open simultaneously
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onEnderChestClick(InventoryClickEvent event) {
                   if (!(event.getView().getTopInventory().getHolder() instanceof EnderChestHolder holder)) return;
@@ -320,8 +310,6 @@ jobs:
 
               @EventHandler(priority = EventPriority.MONITOR)
               public void onInventoryClose(InventoryCloseEvent event) {
-                  // CRITICAL: Only save if the inventory ACTUALLY being closed has our EnderChestHolder!
-                  // This guarantees /shop, /ah, /sinshop, or /menu closing can NEVER overwrite an Ender Chest.
                   if (!(event.getInventory().getHolder() instanceof EnderChestHolder holder)) {
                       return;
                   }
@@ -368,7 +356,6 @@ jobs:
                   }
                   storedChests.put(ownerUuid, updated);
 
-                  // Only mark migrated and mirror to vanilla 27-slot EChest when the owner is online
                   Player onlineOwner = Bukkit.getPlayer(ownerUuid);
                   if (onlineOwner != null) {
                       migratedPlayers.add(ownerUuid);
@@ -389,10 +376,6 @@ jobs:
                   }
               }
 
-              /**
-               * Rejects dummy GUI buttons/filler panes leaked from /shop, /ah, /sinshop, /spawners, or /settings
-               * so they can never be stored inside a player's Ender Chest.
-               */
               private boolean isForeignGuiItem(ItemStack item) {
                   if (item == null || !item.hasItemMeta()) return false;
                   ItemMeta meta = item.getItemMeta();
@@ -408,7 +391,6 @@ jobs:
                   return false;
               }
 
-              // ==================== CRASH-PROOF ATOMIC PERSISTENCE ====================
               private void loadAll() {
                   storedChests.clear();
                   migratedPlayers.clear();
@@ -483,7 +465,7 @@ jobs:
           EOF
 
       - name: Compile JAR
-        run: mvn clean package
+        run: mvn -B package
 
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
