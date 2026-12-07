@@ -19,10 +19,11 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsEChest
-          version: 1.0.2
+          version: 1.0.3
           main: com.strudsen.echest.StrudsEChest
           api-version: '1.21'
-          description: Crash-proof 54-slot Double Ender Chests with async saves and Shulker-safe performance
+          softdepend: [packetevents]
+          description: Crash-proof 54-slot Double Ender Chests with async saves and Shulker packet trimming
           commands:
             ec:
               description: Open your 54-slot Double Ender Chest
@@ -41,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsEChest</artifactId>
-              <version>1.0.2</version>
+              <version>1.0.3</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -53,12 +54,22 @@ jobs:
                       <id>papermc</id>
                       <url>https://repo.papermc.io/repository/maven-public/</url>
                   </repository>
+                  <repository>
+                      <id>codemc-releases</id>
+                      <url>https://repo.codemc.io/repository/maven-releases/</url>
+                  </repository>
               </repositories>
               <dependencies>
                   <dependency>
                       <groupId>io.papermc.paper</groupId>
                       <artifactId>paper-api</artifactId>
                       <version>1.21.4-R0.1-SNAPSHOT</version>
+                      <scope>provided</scope>
+                  </dependency>
+                  <dependency>
+                      <groupId>com.github.retrooper</groupId>
+                      <artifactId>packetevents-spigot</artifactId>
+                      <version>2.14.0</version>
                       <scope>provided</scope>
                   </dependency>
               </dependencies>
@@ -130,8 +141,11 @@ jobs:
 
               private final Map<UUID, ItemStack[]> storedChests = new ConcurrentHashMap<>();
               private final Set<UUID> migratedPlayers = ConcurrentHashMap.newKeySet();
+              private final Set<UUID> activeEchestViewers = ConcurrentHashMap.newKeySet();
               private final AtomicBoolean saveQueued = new AtomicBoolean(false);
               private final Object diskLock = new Object();
+
+              private ShulkerPacketTrimmer packetTrimmer;
 
               private static final class EnderChestHolder implements InventoryHolder {
                   final UUID ownerUuid;
@@ -161,16 +175,32 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
+                  if (Bukkit.getPluginManager().isPluginEnabled("packetevents")) {
+                      try {
+                          this.packetTrimmer = new ShulkerPacketTrimmer(activeEchestViewers);
+                          this.packetTrimmer.register();
+                          getLogger().info("PacketEvents detected! Shulker packet trimmer enabled for /ec.");
+                      } catch (Throwable t) {
+                          getLogger().warning("Could not hook PacketEvents Shulker trimmer: " + t.getMessage());
+                      }
+                  }
+
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       flushAllOpenChests();
                       saveAllAsync();
                   }, 2400L, 2400L);
 
-                  getLogger().info("StrudsEChest v1.0.2 enabled! Async atomic saves & Shulker-safe optimization active.");
+                  getLogger().info("StrudsEChest v1.0.3 enabled! Async atomic saves & Shulker packet trimming active.");
               }
 
               @Override
               public void onDisable() {
+                  if (packetTrimmer != null) {
+                      try {
+                          packetTrimmer.unregister();
+                      } catch (Throwable ignored) {}
+                  }
+                  activeEchestViewers.clear();
                   flushAllOpenChests();
                   saveAllSync();
               }
@@ -251,6 +281,7 @@ jobs:
                       viewer.playSound(viewer.getLocation(), Sound.BLOCK_ENDER_CHEST_OPEN, 0.7f, 1.0f);
                   }
 
+                  activeEchestViewers.add(viewer.getUniqueId());
                   viewer.openInventory(inv);
               }
 
@@ -330,6 +361,7 @@ jobs:
                   if (!(event.getInventory().getHolder() instanceof EnderChestHolder holder)) {
                       return;
                   }
+                  activeEchestViewers.remove(event.getPlayer().getUniqueId());
                   if (holder.savedOnClose) {
                       return;
                   }
@@ -387,6 +419,7 @@ jobs:
 
               @EventHandler
               public void onQuit(PlayerQuitEvent event) {
+                  activeEchestViewers.remove(event.getPlayer().getUniqueId());
                   Inventory top = event.getPlayer().getOpenInventory().getTopInventory();
                   if (top.getHolder() instanceof EnderChestHolder holder && !holder.savedOnClose) {
                       holder.savedOnClose = true;
@@ -506,12 +539,116 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > src/main/java/com/strudsen/echest/ShulkerPacketTrimmer.java
+          package com.strudsen.echest;
+
+          import com.github.retrooper.packetevents.PacketEvents;
+          import com.github.retrooper.packetevents.event.PacketListenerAbstract;
+          import com.github.retrooper.packetevents.event.PacketListenerCommon;
+          import com.github.retrooper.packetevents.event.PacketListenerPriority;
+          import com.github.retrooper.packetevents.event.PacketSendEvent;
+          import com.github.retrooper.packetevents.protocol.component.ComponentTypes;
+          import com.github.retrooper.packetevents.protocol.component.builtin.item.ItemContainerContents;
+          import com.github.retrooper.packetevents.protocol.item.ItemStack;
+          import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+          import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetSlot;
+          import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWindowItems;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.UUID;
+
+          public final class ShulkerPacketTrimmer extends PacketListenerAbstract {
+
+              private static final int MAX_PREVIEW_ITEMS = 5;
+              private final Set<UUID> activeEchestViewers;
+              private PacketListenerCommon registered;
+
+              public ShulkerPacketTrimmer(Set<UUID> activeEchestViewers) {
+                  super(PacketListenerPriority.NORMAL);
+                  this.activeEchestViewers = activeEchestViewers;
+              }
+
+              public void register() {
+                  this.registered = PacketEvents.getAPI().getEventManager().registerListener(this);
+              }
+
+              public void unregister() {
+                  if (this.registered != null) {
+                      PacketEvents.getAPI().getEventManager().unregisterListener(this.registered);
+                      this.registered = null;
+                  }
+              }
+
+              @Override
+              public void onPacketSend(PacketSendEvent event) {
+                  if (event.getUser() == null || event.getUser().getUUID() == null) return;
+                  if (!activeEchestViewers.contains(event.getUser().getUUID())) return;
+
+                  if (event.getPacketType() == PacketType.Play.Server.WINDOW_ITEMS) {
+                      WrapperPlayServerWindowItems wrapper = new WrapperPlayServerWindowItems(event);
+                      if (wrapper.getWindowId() == 0) return;
+
+                      boolean modified = false;
+                      List<ItemStack> items = wrapper.getItems();
+                      if (items != null) {
+                          for (ItemStack item : items) {
+                              if (trimShulker(item)) {
+                                  modified = true;
+                              }
+                          }
+                      }
+                      if (modified) {
+                          event.markForReEncode(true);
+                      }
+                  } else if (event.getPacketType() == PacketType.Play.Server.SET_SLOT) {
+                      WrapperPlayServerSetSlot wrapper = new WrapperPlayServerSetSlot(event);
+                      if (wrapper.getWindowId() == 0) return;
+
+                      if (trimShulker(wrapper.getItem())) {
+                          event.markForReEncode(true);
+                      }
+                  }
+              }
+
+              private boolean trimShulker(ItemStack item) {
+                  if (item == null || item.isEmpty()) return false;
+                  String key = item.getType().getName().getKey();
+                  if (key == null || !key.endsWith("shulker_box")) return false;
+
+                  ItemContainerContents container = item.getComponentOr(ComponentTypes.CONTAINER, null);
+                  if (container == null) return false;
+
+                  List<ItemStack> contents = container.getItems();
+                  if (contents == null || contents.isEmpty()) return false;
+
+                  List<ItemStack> trimmed = new ArrayList<>(MAX_PREVIEW_ITEMS);
+                  int nonEmptyCount = 0;
+                  for (ItemStack inner : contents) {
+                      if (inner == null || inner.isEmpty()) continue;
+                      nonEmptyCount++;
+                      if (trimmed.size() < MAX_PREVIEW_ITEMS) {
+                          trimmed.add(ItemStack.builder()
+                                  .type(inner.getType())
+                                  .amount(inner.getAmount())
+                                  .build());
+                      }
+                  }
+
+                  if (nonEmptyCount == 0) return false;
+                  item.setComponent(ComponentTypes.CONTAINER, new ItemContainerContents(trimmed));
+                  return true;
+              }
+          }
+          EOF
+
       - name: Compile JAR
         run: mvn -B package
 
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsEChest-1.0.2
-          path: target/StrudsEChest-1.0.2.jar
+          name: StrudsEChest-1.0.3
+          path: target/StrudsEChest-1.0.3.jar
           if-no-files-found: error
