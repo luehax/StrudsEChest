@@ -19,10 +19,10 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsEChest
-          version: 1.0.1
+          version: 1.0.2
           main: com.strudsen.echest.StrudsEChest
           api-version: '1.21'
-          description: Crash-proof 54-slot Double Ender Chests with dedicated InventoryHolder and safe vanilla migration
+          description: Crash-proof 54-slot Double Ender Chests with async saves and Shulker-safe performance
           commands:
             ec:
               description: Open your 54-slot Double Ender Chest
@@ -41,7 +41,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsEChest</artifactId>
-              <version>1.0.1</version>
+              <version>1.0.2</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -118,6 +118,7 @@ jobs:
           import java.nio.file.StandardCopyOption;
           import java.util.*;
           import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.atomic.AtomicBoolean;
 
           public class StrudsEChest extends JavaPlugin implements CommandExecutor, Listener {
 
@@ -129,6 +130,8 @@ jobs:
 
               private final Map<UUID, ItemStack[]> storedChests = new ConcurrentHashMap<>();
               private final Set<UUID> migratedPlayers = ConcurrentHashMap.newKeySet();
+              private final AtomicBoolean saveQueued = new AtomicBoolean(false);
+              private final Object diskLock = new Object();
 
               private static final class EnderChestHolder implements InventoryHolder {
                   final UUID ownerUuid;
@@ -160,23 +163,23 @@ jobs:
 
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       flushAllOpenChests();
-                      saveAll();
+                      saveAllAsync();
                   }, 2400L, 2400L);
 
-                  getLogger().info("StrudsEChest v1.0.1 enabled! Dedicated InventoryHolder & atomic saves active.");
+                  getLogger().info("StrudsEChest v1.0.2 enabled! Async atomic saves & Shulker-safe optimization active.");
               }
 
               @Override
               public void onDisable() {
                   flushAllOpenChests();
-                  saveAll();
+                  saveAllSync();
               }
 
               private void flushAllOpenChests() {
                   for (Player p : Bukkit.getOnlinePlayers()) {
                       Inventory top = p.getOpenInventory().getTopInventory();
                       if (top.getHolder() instanceof EnderChestHolder holder) {
-                          saveInventoryToStorage(holder.ownerUuid, top);
+                          saveInventoryToStorage(holder.ownerUuid, top, false);
                       }
                   }
               }
@@ -225,7 +228,7 @@ jobs:
                   for (Player online : Bukkit.getOnlinePlayers()) {
                       Inventory top = online.getOpenInventory().getTopInventory();
                       if (top.getHolder() instanceof EnderChestHolder openHolder && openHolder.ownerUuid.equals(ownerUuid)) {
-                          saveInventoryToStorage(ownerUuid, top);
+                          saveInventoryToStorage(ownerUuid, top, false);
                       }
                   }
 
@@ -273,7 +276,7 @@ jobs:
                       }
                       migratedPlayers.add(ownerUuid);
                       storedChests.put(ownerUuid, expanded);
-                      saveAll();
+                      saveAllAsync();
                   } else {
                       storedChests.put(ownerUuid, expanded);
                   }
@@ -284,17 +287,31 @@ jobs:
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onEnderChestClick(InventoryClickEvent event) {
                   if (!(event.getView().getTopInventory().getHolder() instanceof EnderChestHolder holder)) return;
-                  Bukkit.getScheduler().runTask(this, () -> syncLiveViewers(holder));
+                  if (hasOtherLiveViewer(holder)) {
+                      Bukkit.getScheduler().runTask(this, () -> syncLiveViewers(holder));
+                  }
               }
 
               @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
               public void onEnderChestDrag(InventoryDragEvent event) {
                   if (!(event.getView().getTopInventory().getHolder() instanceof EnderChestHolder holder)) return;
-                  Bukkit.getScheduler().runTask(this, () -> syncLiveViewers(holder));
+                  if (hasOtherLiveViewer(holder)) {
+                      Bukkit.getScheduler().runTask(this, () -> syncLiveViewers(holder));
+                  }
+              }
+
+              private boolean hasOtherLiveViewer(EnderChestHolder sourceHolder) {
+                  for (Player online : Bukkit.getOnlinePlayers()) {
+                      Inventory top = online.getOpenInventory().getTopInventory();
+                      if (top.getHolder() instanceof EnderChestHolder other && other != sourceHolder && other.ownerUuid.equals(sourceHolder.ownerUuid)) {
+                          return true;
+                      }
+                  }
+                  return false;
               }
 
               private void syncLiveViewers(EnderChestHolder sourceHolder) {
-                  saveInventoryToStorage(sourceHolder.ownerUuid, sourceHolder.inventory);
+                  saveInventoryToStorage(sourceHolder.ownerUuid, sourceHolder.inventory, false);
                   ItemStack[] latest = storedChests.get(sourceHolder.ownerUuid);
                   if (latest == null) return;
 
@@ -318,8 +335,8 @@ jobs:
                   }
                   holder.savedOnClose = true;
 
-                  saveInventoryToStorage(holder.ownerUuid, event.getInventory());
-                  saveAll();
+                  saveInventoryToStorage(holder.ownerUuid, event.getInventory(), true);
+                  saveAllAsync();
 
                   if (!(event.getPlayer() instanceof Player viewer)) return;
 
@@ -342,7 +359,7 @@ jobs:
                   }
               }
 
-              private void saveInventoryToStorage(UUID ownerUuid, Inventory inv) {
+              private void saveInventoryToStorage(UUID ownerUuid, Inventory inv, boolean syncVanilla) {
                   if (!(inv.getHolder() instanceof EnderChestHolder)) return;
 
                   ItemStack[] updated = new ItemStack[ECHEST_SIZE];
@@ -356,12 +373,14 @@ jobs:
                   }
                   storedChests.put(ownerUuid, updated);
 
-                  Player onlineOwner = Bukkit.getPlayer(ownerUuid);
-                  if (onlineOwner != null) {
-                      migratedPlayers.add(ownerUuid);
-                      Inventory vanillaEc = onlineOwner.getEnderChest();
-                      for (int i = 0; i < Math.min(27, vanillaEc.getSize()); i++) {
-                          vanillaEc.setItem(i, updated[i] != null ? updated[i].clone() : null);
+                  if (syncVanilla) {
+                      Player onlineOwner = Bukkit.getPlayer(ownerUuid);
+                      if (onlineOwner != null) {
+                          migratedPlayers.add(ownerUuid);
+                          Inventory vanillaEc = onlineOwner.getEnderChest();
+                          for (int i = 0; i < Math.min(27, vanillaEc.getSize()); i++) {
+                              vanillaEc.setItem(i, updated[i] != null ? updated[i].clone() : null);
+                          }
                       }
                   }
               }
@@ -371,8 +390,8 @@ jobs:
                   Inventory top = event.getPlayer().getOpenInventory().getTopInventory();
                   if (top.getHolder() instanceof EnderChestHolder holder && !holder.savedOnClose) {
                       holder.savedOnClose = true;
-                      saveInventoryToStorage(holder.ownerUuid, top);
-                      saveAll();
+                      saveInventoryToStorage(holder.ownerUuid, top, true);
+                      saveAllAsync();
                   }
               }
 
@@ -437,28 +456,51 @@ jobs:
                   }
               }
 
-              private synchronized void saveAll() {
-                  YamlConfiguration out = new YamlConfiguration();
-                  for (Map.Entry<UUID, ItemStack[]> entry : storedChests.entrySet()) {
-                      String uuidKey = entry.getKey().toString();
-                      out.set(uuidKey + ".migrated", migratedPlayers.contains(entry.getKey()));
-                      ItemStack[] items = entry.getValue();
-                      for (int i = 0; i < ECHEST_SIZE; i++) {
-                          if (items[i] != null && !items[i].getType().isAir() && !isForeignGuiItem(items[i])) {
-                              out.set(uuidKey + ".slots." + i, items[i]);
+              private void saveAllAsync() {
+                  if (!isEnabled()) {
+                      saveAllSync();
+                      return;
+                  }
+                  if (!saveQueued.compareAndSet(false, true)) {
+                      return;
+                  }
+                  Map<UUID, ItemStack[]> snapshot = new HashMap<>(storedChests);
+                  Set<UUID> migratedSnapshot = new HashSet<>(migratedPlayers);
+                  Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+                      saveQueued.set(false);
+                      writeSnapshotToDisk(snapshot, migratedSnapshot);
+                  });
+              }
+
+              private void saveAllSync() {
+                  writeSnapshotToDisk(new HashMap<>(storedChests), new HashSet<>(migratedPlayers));
+              }
+
+              private void writeSnapshotToDisk(Map<UUID, ItemStack[]> snapshot, Set<UUID> migratedSnapshot) {
+                  synchronized (diskLock) {
+                      YamlConfiguration out = new YamlConfiguration();
+                      for (Map.Entry<UUID, ItemStack[]> entry : snapshot.entrySet()) {
+                          String uuidKey = entry.getKey().toString();
+                          out.set(uuidKey + ".migrated", migratedSnapshot.contains(entry.getKey()));
+                          ItemStack[] items = entry.getValue();
+                          if (items == null) continue;
+                          for (int i = 0; i < ECHEST_SIZE; i++) {
+                              if (items[i] != null && !items[i].getType().isAir() && !isForeignGuiItem(items[i])) {
+                                  out.set(uuidKey + ".slots." + i, items[i]);
+                              }
                           }
                       }
-                  }
-                  try {
-                      getDataFolder().mkdirs();
-                      File tempFile = new File(getDataFolder(), "echests.yml.tmp");
-                      out.save(tempFile);
-                      if (dataFile.exists() && dataFile.length() > 0L) {
-                          Files.copy(dataFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                      try {
+                          getDataFolder().mkdirs();
+                          File tempFile = new File(getDataFolder(), "echests.yml.tmp");
+                          out.save(tempFile);
+                          if (dataFile.exists() && dataFile.length() > 0L) {
+                              Files.copy(dataFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                          }
+                          Files.move(tempFile.toPath(), dataFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                      } catch (IOException e) {
+                          getLogger().severe("Failed to save echests.yml: " + e.getMessage());
                       }
-                      Files.move(tempFile.toPath(), dataFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                  } catch (IOException e) {
-                      getLogger().severe("Failed to save echests.yml: " + e.getMessage());
                   }
               }
           }
@@ -470,6 +512,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsEChest-1.0.1
-          path: target/StrudsEChest-1.0.1.jar
+          name: StrudsEChest-1.0.2
+          path: target/StrudsEChest-1.0.2.jar
           if-no-files-found: error
