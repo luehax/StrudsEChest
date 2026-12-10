@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsEChest
-          version: 1.0.3
+          version: 1.0.4
           main: com.strudsen.echest.StrudsEChest
           api-version: '1.21'
           softdepend: [packetevents]
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsEChest</artifactId>
-              <version>1.0.3</version>
+              <version>1.0.4</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -190,7 +190,7 @@ jobs:
                       saveAllAsync();
                   }, 2400L, 2400L);
 
-                  getLogger().info("StrudsEChest v1.0.3 enabled! Async atomic saves & Shulker packet trimming active.");
+                  getLogger().info("StrudsEChest v1.0.4 enabled! Async atomic saves & Shulker packet trimming active.");
               }
 
               @Override
@@ -436,7 +436,8 @@ jobs:
                       String ns = key.getNamespace();
                       String k = key.getKey();
                       if (k.contains("gui") || k.contains("action") || k.contains("dummy")
-                              || ns.equals("strudsmpcore") || ns.equals("strudssinshop")) {
+                              || ns.equals("strudsmpcore")
+                              || (ns.equals("strudssinshop") && k.equals("sin_store_url"))) {
                           return true;
                       }
                   }
@@ -649,6 +650,6 @@ jobs:
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsEChest-1.0.3
-          path: target/StrudsEChest-1.0.3.jar
+          name: StrudsEChest-1.0.4
+          path: target/StrudsEChest-1.0.4.jar
           if-no-files-found: error
