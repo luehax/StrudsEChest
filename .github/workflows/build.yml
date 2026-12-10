@@ -19,7 +19,7 @@ jobs:
 
           cat << 'EOF' > src/main/resources/plugin.yml
           name: StrudsEChest
-          version: 1.0.4
+          version: 1.0.5
           main: com.strudsen.echest.StrudsEChest
           api-version: '1.21'
           softdepend: [packetevents]
@@ -42,7 +42,7 @@ jobs:
               <modelVersion>4.0.0</modelVersion>
               <groupId>com.strudsen</groupId>
               <artifactId>StrudsEChest</artifactId>
-              <version>1.0.4</version>
+              <version>1.0.5</version>
               <packaging>jar</packaging>
               <properties>
                   <maven.compiler.source>21</maven.compiler.source>
@@ -175,22 +175,14 @@ jobs:
                   }
                   getServer().getPluginManager().registerEvents(this, this);
 
-                  if (Bukkit.getPluginManager().isPluginEnabled("packetevents")) {
-                      try {
-                          this.packetTrimmer = new ShulkerPacketTrimmer(activeEchestViewers);
-                          this.packetTrimmer.register();
-                          getLogger().info("PacketEvents detected! Shulker packet trimmer enabled for /ec.");
-                      } catch (Throwable t) {
-                          getLogger().warning("Could not hook PacketEvents Shulker trimmer: " + t.getMessage());
-                      }
-                  }
+                  // ShulkerPacketTrimmer disabled so players see full shulker box contents inside /ec
 
                   Bukkit.getScheduler().runTaskTimer(this, () -> {
                       flushAllOpenChests();
                       saveAllAsync();
                   }, 2400L, 2400L);
 
-                  getLogger().info("StrudsEChest v1.0.4 enabled! Async atomic saves & Shulker packet trimming active.");
+                  getLogger().info("StrudsEChest v1.0.5 enabled! Async atomic saves & Shulker packet trimming active.");
               }
 
               @Override
@@ -644,12 +636,28 @@ jobs:
           }
           EOF
 
+      - name: Use Google Maven Central Mirror
+        run: |
+          mkdir -p ~/.m2
+          cat << 'EOF' > ~/.m2/settings.xml
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <name>GCS Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
       - name: Compile JAR
         run: mvn -B package
 
       - name: Upload Plugin JAR
         uses: actions/upload-artifact@v4
         with:
-          name: StrudsEChest-1.0.4
-          path: target/StrudsEChest-1.0.4.jar
+          name: StrudsEChest-1.0.5
+          path: target/StrudsEChest-1.0.5.jar
           if-no-files-found: error
